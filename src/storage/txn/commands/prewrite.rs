@@ -2338,6 +2338,334 @@ mod tests {
     }
 
     #[test]
+    fn test_post_commit_delayed_prewrite_matrix() {
+        // Matrix verification for pingcap/tidb#73802#issuecomment-7479611011:
+        // Setup: ordinary 2PC (no async commit, no 1PC, no rollback).
+        // T1 (start_ts=10, for_update_ts=10, commit_ts=15) writes (B="9", C="9") with primary=C.
+        // T2 (start_ts=20, for_update_ts=20, commit_ts=25) writes (B="11", C="11") with primary=C.
+        // Then a delayed Prewrite(T1, B="9") arrives after both T1 and T2 have committed.
+        let setup_committed_history = || {
+            let mut engine = TestEngineBuilder::new().build().unwrap();
+            let cm = ConcurrencyManager::new_for_test(1.into());
+            let mut stats = Statistics::default();
+
+            // T1: pessimistic 2PC, C uses DoPessimisticCheck (primary), B uses SkipPessimisticCheck
+            must_acquire_pessimistic_lock(&mut engine, b"C", b"C", 10, 10);
+            let t1_prewrite = PrewritePessimistic::new(
+                vec![
+                    (
+                        Mutation::make_put(Key::from_raw(b"C"), b"9".to_vec()),
+                        DoPessimisticCheck,
+                    ),
+                    (
+                        Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec()),
+                        SkipPessimisticCheck,
+                    ),
+                ],
+                b"C".to_vec(),
+                10.into(),
+                1000,
+                10.into(),
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![],
+                Context::default(),
+            );
+            prewrite_command(&mut engine, cm.clone(), &mut stats, t1_prewrite).unwrap();
+            must_commit(&mut engine, b"C", 10, 15);
+            must_commit(&mut engine, b"B", 10, 15);
+
+            // T2: ordinary 2PC commits newer version (B="11", C="11")
+            must_acquire_pessimistic_lock(&mut engine, b"C", b"C", 20, 20);
+            let t2_prewrite = PrewritePessimistic::new(
+                vec![
+                    (
+                        Mutation::make_put(Key::from_raw(b"C"), b"11".to_vec()),
+                        DoPessimisticCheck,
+                    ),
+                    (
+                        Mutation::make_put(Key::from_raw(b"B"), b"11".to_vec()),
+                        SkipPessimisticCheck,
+                    ),
+                ],
+                b"C".to_vec(),
+                20.into(),
+                1000,
+                20.into(),
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![],
+                Context::default(),
+            );
+            prewrite_command(&mut engine, cm.clone(), &mut stats, t2_prewrite).unwrap();
+            must_commit(&mut engine, b"C", 20, 25);
+            must_commit(&mut engine, b"B", 20, 25);
+
+            must_unlocked(&mut engine, b"B");
+            must_unlocked(&mut engine, b"C");
+            must_get(&mut engine, b"B", 30, b"11");
+            must_get(&mut engine, b"C", 30, b"11");
+            (engine, cm)
+        };
+
+        fn run_cmd<E: Engine>(
+            engine: &mut E,
+            cm: &ConcurrencyManager,
+            cmd: crate::storage::txn::commands::TypedCommand<PrewriteResult>,
+            txn_status_cache: Arc<TxnStatusCache>,
+        ) -> (usize, ProcessResult) {
+            let mut stats = Statistics::default();
+            let ctx = WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm.clone(),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut stats,
+                async_apply_prewrite: false,
+                raw_ext: None,
+                txn_status_cache,
+            };
+            let snap = engine.snapshot(Default::default()).unwrap();
+            let wr = cmd.cmd.process_write(snap, ctx).unwrap();
+            let modifies_len = wr.to_be_write.modifies.len();
+            if !wr.to_be_write.modifies.is_empty() {
+                crate::storage::mvcc::tests::write(
+                    engine,
+                    &Context::default(),
+                    wr.to_be_write.modifies,
+                );
+            }
+            (modifies_len, wr.pr)
+        }
+
+        // (a) Optimistic 2PC (for_update_ts == 0, skip_constraint_check = false):
+        // Both is_retry_request = false and true are caught by check_for_newer_version ->
+        // WriteConflict -> check_committed_record_on_err -> idempotent no-op.
+        for is_retry in [false, true] {
+            let (mut engine, cm) = setup_committed_history();
+            let mut ctx = Context::default();
+            ctx.set_is_retry_request(is_retry);
+            let cmd = Prewrite::new(
+                vec![Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec())],
+                b"C".to_vec(),
+                10.into(),
+                1000,
+                false, // skip_constraint_check = false
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                ctx,
+            );
+            let (modifies_len, _) = run_cmd(
+                &mut engine,
+                &cm,
+                cmd,
+                Arc::new(TxnStatusCache::new_for_test()),
+            );
+            assert_eq!(modifies_len, 0, "optimistic is_retry={is_retry}");
+            must_unlocked(&mut engine, b"B");
+        }
+
+        // (b) Pessimistic 2PC — SkipPessimisticCheck:
+        // - is_retry_request = false & txn_status_cache miss => RECREATES OBSOLETE LOCK!
+        // - is_retry_request = true  & txn_status_cache miss => no-op (unlocked)
+        // - is_retry_request = false & txn_status_cache hit  => forced to retry => no-op (unlocked)
+        {
+            // b1: is_retry = false, cache miss -> RECREATES OBSOLETE LOCK
+            let (mut engine, cm) = setup_committed_history();
+            let mut ctx = Context::default();
+            ctx.set_is_retry_request(false);
+            let cmd = PrewritePessimistic::new(
+                vec![(
+                    Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec()),
+                    SkipPessimisticCheck,
+                )],
+                b"C".to_vec(),
+                10.into(),
+                1000,
+                10.into(),
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![],
+                ctx,
+            );
+            let (modifies_len, _) = run_cmd(
+                &mut engine,
+                &cm,
+                cmd,
+                Arc::new(TxnStatusCache::new_for_test()),
+            );
+            assert!(modifies_len > 0);
+            let lock = must_locked(&mut engine, b"B", 10);
+            assert_eq!(lock.short_value.as_deref(), Some(b"9".as_slice()));
+            // Durable commit history is unchanged: latest write is still T2(25), T1(15) retained.
+            must_seek_write(&mut engine, b"B", 30, 20, 25, WriteType::Put);
+            must_seek_write(&mut engine, b"B", 24, 10, 15, WriteType::Put);
+
+            // Verify what ResolveLockLite(start_ts=10, commit_ts=15, keys=[B]) produces:
+            // commit() sees the recreated lock and DOES re-write CF_WRITE[B, 15] in addition to
+            // deleting CF_LOCK[B], while leaving CF_WRITE[B, 25] (T2="11") intact.
+            let resolve_cmd = crate::storage::txn::commands::ResolveLockLite::new(
+                10.into(),
+                15.into(),
+                vec![Key::from_raw(b"B")],
+                Context::default(),
+            );
+            let mut stats = Statistics::default();
+            let wctx = WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm.clone(),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut stats,
+                async_apply_prewrite: false,
+                raw_ext: None,
+                txn_status_cache: Arc::new(TxnStatusCache::new_for_test()),
+            };
+            let snap = engine.snapshot(Default::default()).unwrap();
+            let wr = resolve_cmd.cmd.process_write(snap, wctx).unwrap();
+            let has_cf_write_put = wr.to_be_write.modifies.iter().any(|m| {
+                matches!(
+                    m,
+                    crate::storage::kv::Modify::Put(cf, k, _)
+                        if *cf == CF_WRITE && *k == Key::from_raw(b"B").append_ts(15.into())
+                )
+            });
+            let has_cf_lock_del = wr.to_be_write.modifies.iter().any(|m| {
+                matches!(
+                    m,
+                    crate::storage::kv::Modify::Delete(cf, k)
+                        if *cf == engine_traits::CF_LOCK && *k == Key::from_raw(b"B")
+                )
+            });
+            assert!(has_cf_write_put, "ResolveLockLite re-writes CF_WRITE[B, 15]");
+            assert!(has_cf_lock_del, "ResolveLockLite deletes CF_LOCK[B]");
+            crate::storage::mvcc::tests::write(
+                &engine,
+                &Context::default(),
+                wr.to_be_write.modifies,
+            );
+            must_unlocked(&mut engine, b"B");
+            must_get(&mut engine, b"B", 30, b"11");
+            must_seek_write(&mut engine, b"B", 30, 20, 25, WriteType::Put);
+            must_seek_write(&mut engine, b"B", 24, 10, 15, WriteType::Put);
+        }
+        {
+            // b2: is_retry = true, cache miss -> no-op
+            let (mut engine, cm) = setup_committed_history();
+            let mut ctx = Context::default();
+            ctx.set_is_retry_request(true);
+            let cmd = PrewritePessimistic::new(
+                vec![(
+                    Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec()),
+                    SkipPessimisticCheck,
+                )],
+                b"C".to_vec(),
+                10.into(),
+                1000,
+                10.into(),
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![],
+                ctx,
+            );
+            let (modifies_len, _) = run_cmd(
+                &mut engine,
+                &cm,
+                cmd,
+                Arc::new(TxnStatusCache::new_for_test()),
+            );
+            assert_eq!(modifies_len, 0);
+            must_unlocked(&mut engine, b"B");
+        }
+        {
+            // b3: is_retry = false, txn_status_cache hit -> forced to retry -> no-op
+            let (mut engine, cm) = setup_committed_history();
+            let cache = Arc::new(TxnStatusCache::new_for_test());
+            cache.insert_committed(10.into(), 15.into(), std::time::SystemTime::now());
+            let mut ctx = Context::default();
+            ctx.set_is_retry_request(false);
+            let cmd = PrewritePessimistic::new(
+                vec![(
+                    Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec()),
+                    SkipPessimisticCheck,
+                )],
+                b"C".to_vec(),
+                10.into(),
+                1000,
+                10.into(),
+                2,
+                0.into(),
+                0.into(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![],
+                ctx,
+            );
+            let (modifies_len, _) = run_cmd(&mut engine, &cm, cmd, cache);
+            assert_eq!(modifies_len, 0);
+            must_unlocked(&mut engine, b"B");
+        }
+
+        // (c) Pessimistic 2PC — DoPessimisticCheck & DoConstraintCheck:
+        // Both is_retry_request = false and true leave key B unlocked and unchanged.
+        for action in [DoPessimisticCheck, DoConstraintCheck] {
+            for is_retry in [false, true] {
+                let (mut engine, cm) = setup_committed_history();
+                let mut ctx = Context::default();
+                ctx.set_is_retry_request(is_retry);
+                let cmd = PrewritePessimistic::new(
+                    vec![(
+                        Mutation::make_put(Key::from_raw(b"B"), b"9".to_vec()),
+                        action,
+                    )],
+                    b"C".to_vec(),
+                    10.into(),
+                    1000,
+                    10.into(),
+                    2,
+                    0.into(),
+                    0.into(),
+                    None,
+                    false,
+                    AssertionLevel::Off,
+                    vec![],
+                    ctx,
+                );
+                let (modifies_len, _) = run_cmd(
+                    &mut engine,
+                    &cm,
+                    cmd,
+                    Arc::new(TxnStatusCache::new_for_test()),
+                );
+                assert_eq!(
+                    modifies_len, 0,
+                    "action={action:?}, is_retry={is_retry}"
+                );
+                must_unlocked(&mut engine, b"B");
+            }
+        }
+    }
+
+    #[test]
     fn test_prewrite_rolledback_transaction() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new_for_test(1.into());

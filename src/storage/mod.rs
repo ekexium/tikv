@@ -10320,6 +10320,476 @@ mod tests {
     }
 
     #[test]
+    fn test_post_commit_delayed_prewrite_snapshot_read_anomaly() {
+        // Reproduces pingcap/tidb#73802#issuecomment-7479611011 end-to-end at the TiKV Storage layer.
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine.clone(), MockLockManager::new())
+                .build()
+                .unwrap();
+
+        let (key_b, key_c) = (b"B".to_vec(), b"C".to_vec());
+
+        // Helper to run ordinary 2PC pessimistic txn writing (B=val, C=val) with primary=C.
+        let commit_pessimistic_2pc = |start_ts: u64, commit_ts: u64, val: &[u8]| {
+            let (tx, rx) = channel();
+            storage
+                .sched_txn_command(
+                    commands::AcquirePessimisticLock::new(
+                        vec![(Key::from_raw(&key_c), false)],
+                        key_c.clone(),
+                        start_ts.into(),
+                        1000,
+                        false,
+                        start_ts.into(),
+                        None,
+                        false,
+                        0.into(),
+                        false,
+                        false,
+                        false,
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx.clone(), 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::new(
+                        vec![
+                            (
+                                Mutation::make_put(Key::from_raw(&key_c), val.to_vec()),
+                                DoPessimisticCheck,
+                            ),
+                            (
+                                Mutation::make_put(Key::from_raw(&key_b), val.to_vec()),
+                                SkipPessimisticCheck,
+                            ),
+                        ],
+                        key_c.clone(),
+                        start_ts.into(),
+                        1000,
+                        start_ts.into(),
+                        2,
+                        0.into(),
+                        0.into(),
+                        None,
+                        false,
+                        AssertionLevel::Off,
+                        vec![],
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx.clone(), 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+
+            storage
+                .sched_txn_command(
+                    commands::Commit::new(
+                        vec![Key::from_raw(&key_c), Key::from_raw(&key_b)],
+                        start_ts.into(),
+                        commit_ts.into(),
+                        None,
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        };
+
+        // 1. T1 (start_ts=10, commit_ts=15) commits (B="9", C="9").
+        commit_pessimistic_2pc(10, 15, b"9");
+        // 2. T2 (start_ts=20, commit_ts=25) commits (B="11", C="11").
+        commit_pessimistic_2pc(20, 25, b"11");
+
+        let read_ts = TimeStamp::from(30);
+        let mut base_ctx = Context::default();
+        base_ctx.set_isolation_level(IsolationLevel::Si);
+
+        // 3. First Get(B, read_ts=30) succeeds and returns "11".
+        assert_eq!(
+            block_on(storage.get(base_ctx.clone(), Key::from_raw(&key_b), read_ts))
+                .unwrap()
+                .0,
+            Some(b"11".to_vec())
+        );
+
+        // 3b. While T1 is still warm in the in-memory txn_status_cache on the same store,
+        // Prewriter::process_write upgrades is_retry_request to true, so the delayed prewrite
+        // is mitigated and does NOT recreate an obsolete lock.
+        {
+            let (tx, rx) = channel();
+            let mut delayed_ctx = Context::default();
+            delayed_ctx.set_is_retry_request(false);
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::new(
+                        vec![(
+                            Mutation::make_put(Key::from_raw(&key_b), b"9".to_vec()),
+                            SkipPessimisticCheck,
+                        )],
+                        key_c.clone(),
+                        10.into(),
+                        1000,
+                        10.into(),
+                        2,
+                        0.into(),
+                        0.into(),
+                        None,
+                        false,
+                        AssertionLevel::Off,
+                        vec![],
+                        delayed_ctx,
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+            assert_eq!(
+                block_on(storage.get(base_ctx.clone(), Key::from_raw(&key_b), read_ts))
+                    .unwrap()
+                    .0,
+                Some(b"11".to_vec())
+            );
+        }
+
+        // 4. Rebuild Storage over the same RocksDB engine to simulate a txn_status_cache miss
+        // (e.g., leader transfer to another store, TiKV restart, or LRU cache eviction).
+        // Now the exact same delayed original Prewrite(T1, B="9", SkipPessimisticCheck,
+        // is_retry_request=false) recreates an obsolete lock for T1 on B!
+        drop(storage);
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine.clone(), MockLockManager::new())
+                .build()
+                .unwrap();
+        {
+            let (tx, rx) = channel();
+            let mut delayed_ctx = Context::default();
+            delayed_ctx.set_is_retry_request(false);
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::new(
+                        vec![(
+                            Mutation::make_put(Key::from_raw(&key_b), b"9".to_vec()),
+                            SkipPessimisticCheck,
+                        )],
+                        key_c.clone(),
+                        10.into(),
+                        1000,
+                        10.into(),
+                        2,
+                        0.into(),
+                        0.into(),
+                        None,
+                        false,
+                        AssertionLevel::Off,
+                        vec![],
+                        delayed_ctx,
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        }
+
+        // 5. Get(B, read_ts=30) without committed_locks/resolved_locks hits KeyIsLocked(ts=10).
+        let locked_err = block_on(storage.get(base_ctx.clone(), Key::from_raw(&key_b), read_ts))
+            .unwrap_err();
+        match locked_err {
+            Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(mvcc::Error(
+                box mvcc::ErrorInner::KeyIsLocked(info),
+            ))))) => {
+                assert_eq!(info.get_lock_version(), 10);
+                assert_eq!(info.get_primary_lock(), key_c.as_slice());
+            }
+            e => panic!("expected KeyIsLocked for T1(10), got {:?}", e),
+        }
+
+        // 6. Client checks primary C status via CheckTxnStatus(primary=C, lock_ts=10, caller_start_ts=30)
+        // and learns T1 was committed at commit_ts=15 <= read_ts=30.
+        {
+            let (tx, rx) = channel();
+            storage
+                .sched_txn_command(
+                    commands::CheckTxnStatus::new(
+                        Key::from_raw(&key_c),
+                        10.into(),
+                        30.into(),
+                        30.into(),
+                        false,
+                        false,
+                        false,
+                        true,
+                        Context::default(),
+                    ),
+                    Box::new(move |res| {
+                        assert_eq!(res.unwrap(), TxnStatus::committed(15.into()));
+                        tx.send(()).unwrap();
+                    }),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        }
+
+        // 7. Client retries Get(B, read_ts=30) with ctx.committed_locks = [10] (access_locks).
+        // SNAPSHOT READ ANOMALY: returns stale "9" directly from obsolete lock instead of "11"!
+        let mut committed_ctx = base_ctx.clone();
+        committed_ctx.set_committed_locks(vec![10]);
+        assert_eq!(
+            block_on(storage.get(committed_ctx.clone(), Key::from_raw(&key_b), read_ts))
+                .unwrap()
+                .0,
+            Some(b"9".to_vec())
+        );
+
+        // 8. Duplicate-free BatchGet([B, C], read_ts=30) with ctx.committed_locks = [10]
+        // returns fractured snapshot (B="9", C="11")!
+        let batch_res = block_on(storage.batch_get(
+            committed_ctx.clone(),
+            vec![Key::from_raw(&key_b), Key::from_raw(&key_c)],
+            read_ts,
+        ))
+        .unwrap()
+        .0;
+        let batch_pairs: Vec<(Vec<u8>, Vec<u8>)> =
+            batch_res.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            batch_pairs,
+            vec![(key_b.clone(), b"9".to_vec()), (key_c.clone(), b"11".to_vec())]
+        );
+
+        // 9. Forward and backward Scan with ctx.committed_locks = [10] exhibit the same anomaly.
+        let fwd = block_on(storage.scan(
+            committed_ctx.clone(),
+            Key::from_raw(b"\x00"),
+            None,
+            10,
+            0,
+            read_ts,
+            false,
+            false,
+        ))
+        .unwrap();
+        let fwd_pairs: Vec<(Vec<u8>, Vec<u8>)> = fwd.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            fwd_pairs,
+            vec![(key_b.clone(), b"9".to_vec()), (key_c.clone(), b"11".to_vec())]
+        );
+
+        let rev = block_on(storage.scan(
+            committed_ctx.clone(),
+            Key::from_raw(b"\xff"),
+            None,
+            10,
+            0,
+            read_ts,
+            false,
+            true,
+        ))
+        .unwrap();
+        let rev_pairs: Vec<(Vec<u8>, Vec<u8>)> = rev.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            rev_pairs,
+            vec![(key_c.clone(), b"11".to_vec()), (key_b.clone(), b"9".to_vec())]
+        );
+
+        // 10. Contrast with ctx.resolved_locks = [10] (bypass_locks): bypasses lock and reads CF_WRITE -> "11".
+        let mut resolved_ctx = base_ctx.clone();
+        resolved_ctx.set_resolved_locks(vec![10]);
+        assert_eq!(
+            block_on(storage.get(resolved_ctx, Key::from_raw(&key_b), read_ts))
+                .unwrap()
+                .0,
+            Some(b"11".to_vec())
+        );
+
+        // 11. ResolveLockLite(start_ts=10, commit_ts=15, keys=[B]) re-writes CF_WRITE[B, 15]
+        // and unlocks B; afterwards normal Get(B, 30) and BatchGet([B, C], 30) return "11".
+        {
+            let (tx, rx) = channel();
+            storage
+                .sched_txn_command(
+                    commands::ResolveLockLite::new(
+                        10.into(),
+                        15.into(),
+                        vec![Key::from_raw(&key_b)],
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        }
+        assert_eq!(
+            block_on(storage.get(base_ctx.clone(), Key::from_raw(&key_b), read_ts))
+                .unwrap()
+                .0,
+            Some(b"11".to_vec())
+        );
+        let batch_after = block_on(storage.batch_get(
+            base_ctx,
+            vec![Key::from_raw(&key_b), Key::from_raw(&key_c)],
+            read_ts,
+        ))
+        .unwrap()
+        .0;
+        let batch_after_pairs: Vec<(Vec<u8>, Vec<u8>)> =
+            batch_after.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            batch_after_pairs,
+            vec![
+                (key_b.clone(), b"11".to_vec()),
+                (key_c.clone(), b"11".to_vec())
+            ]
+        );
+
+        // 12. Also verify long values (> SHORT_VALUE_MAX_LEN, stored in CF_DEFAULT):
+        // delayed Prewrite(T3, BL=long_9) after T3(100->105) and T4(110->115) also
+        // reproduces Get(BL) = long_11 then long_9 and BatchGet([BL, CL]) = (long_9, long_11).
+        let (key_bl, key_cl) = (b"BL".to_vec(), b"CL".to_vec());
+        let long_9 = vec![b'9'; SHORT_VALUE_MAX_LEN + 32];
+        let long_11 = vec![b'1'; SHORT_VALUE_MAX_LEN + 32];
+        let commit_long = |start_ts: u64, commit_ts: u64, val: &[u8]| {
+            let (tx, rx) = channel();
+            storage
+                .sched_txn_command(
+                    commands::AcquirePessimisticLock::new(
+                        vec![(Key::from_raw(&key_cl), false)],
+                        key_cl.clone(),
+                        start_ts.into(),
+                        1000,
+                        false,
+                        start_ts.into(),
+                        None,
+                        false,
+                        0.into(),
+                        false,
+                        false,
+                        false,
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx.clone(), 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::new(
+                        vec![
+                            (
+                                Mutation::make_put(Key::from_raw(&key_cl), val.to_vec()),
+                                DoPessimisticCheck,
+                            ),
+                            (
+                                Mutation::make_put(Key::from_raw(&key_bl), val.to_vec()),
+                                SkipPessimisticCheck,
+                            ),
+                        ],
+                        key_cl.clone(),
+                        start_ts.into(),
+                        1000,
+                        start_ts.into(),
+                        2,
+                        0.into(),
+                        0.into(),
+                        None,
+                        false,
+                        AssertionLevel::Off,
+                        vec![],
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx.clone(), 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+            storage
+                .sched_txn_command(
+                    commands::Commit::new(
+                        vec![Key::from_raw(&key_cl), Key::from_raw(&key_bl)],
+                        start_ts.into(),
+                        commit_ts.into(),
+                        None,
+                        Context::default(),
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        };
+        commit_long(100, 105, &long_9);
+        commit_long(110, 115, &long_11);
+        let read_ts2 = TimeStamp::from(120);
+        let mut base_ctx2 = Context::default();
+        base_ctx2.set_isolation_level(IsolationLevel::Si);
+        assert_eq!(
+            block_on(storage.get(base_ctx2.clone(), Key::from_raw(&key_bl), read_ts2))
+                .unwrap()
+                .0,
+            Some(long_11.clone())
+        );
+        // Rebuild Storage over the same engine so txn_status_cache misses T3(100).
+        drop(storage);
+        let storage =
+            TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
+                .build()
+                .unwrap();
+        {
+            let (tx, rx) = channel();
+            let mut delayed_ctx = Context::default();
+            delayed_ctx.set_is_retry_request(false);
+            storage
+                .sched_txn_command(
+                    commands::PrewritePessimistic::new(
+                        vec![(
+                            Mutation::make_put(Key::from_raw(&key_bl), long_9.clone()),
+                            SkipPessimisticCheck,
+                        )],
+                        key_cl.clone(),
+                        100.into(),
+                        1000,
+                        100.into(),
+                        2,
+                        0.into(),
+                        0.into(),
+                        None,
+                        false,
+                        AssertionLevel::Off,
+                        vec![],
+                        delayed_ctx,
+                    ),
+                    expect_ok_callback(tx, 0),
+                )
+                .unwrap();
+            rx.recv().unwrap();
+        }
+        let mut committed_ctx2 = base_ctx2;
+        committed_ctx2.set_committed_locks(vec![100]);
+        assert_eq!(
+            block_on(storage.get(committed_ctx2.clone(), Key::from_raw(&key_bl), read_ts2))
+                .unwrap()
+                .0,
+            Some(long_9.clone())
+        );
+        let batch_long = block_on(storage.batch_get(
+            committed_ctx2,
+            vec![Key::from_raw(&key_bl), Key::from_raw(&key_cl)],
+            read_ts2,
+        ))
+        .unwrap()
+        .0;
+        let batch_long_pairs: Vec<(Vec<u8>, Vec<u8>)> =
+            batch_long.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            batch_long_pairs,
+            vec![(key_bl, long_9), (key_cl, long_11)]
+        );
+    }
+
+    #[test]
     fn test_async_commit_prewrite() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
