@@ -11952,6 +11952,156 @@ mod tests {
     }
 
     #[test]
+    fn review_19896_delayed_rollback_keeps_newer_fallback_lock() {
+        let txn_ext = Arc::new(TxnExt::default());
+        let builder = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true);
+        let in_memory_peer_size_limit = builder.in_memory_peer_size_limit.clone();
+        let storage = builder.build_for_txn(txn_ext.clone()).unwrap();
+        let key = Key::from_raw(b"k1");
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)],
+                    10,
+                    10,
+                    false,
+                    false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        // Make overwriting the existing in-memory lock exceed the peer quota so the
+        // next request falls back to Raft.
+        in_memory_peer_size_limit.store(0, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)],
+                    10,
+                    20,
+                    false,
+                    false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        // Pipelined pessimistic locking may respond before apply. Wait until the
+        // fallback lock is visible in CF_LOCK before comparing the two copies.
+        let mut engine = storage.get_engine().engine;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = engine.snapshot(Default::default()).unwrap();
+            let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+            match reader.load_lock(&key).unwrap() {
+                Some(Either::Left(lock)) if lock.for_update_ts == 20.into() => break,
+                _ if std::time::Instant::now() < deadline => thread::yield_now(),
+                lock => panic!("fallback lock was not applied to CF_LOCK: {:?}", lock),
+            }
+        }
+
+        // Applying the fallback lock must remove the old in-memory lock so the
+        // newer lock in CF_LOCK is visible.
+        assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PessimisticRollback::new(
+                    vec![key.clone()],
+                    10.into(),
+                    10.into(),
+                    None,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        match reader.load_lock(&key).unwrap() {
+            Some(Either::Left(lock)) => assert_eq!(lock.for_update_ts, 20.into()),
+            lock => panic!("delayed rollback removed the newer lock: {:?}", lock),
+        }
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                commands::PrewritePessimistic::with_for_update_ts_constraints(
+                    vec![(
+                        Mutation::make_put(key.clone(), b"v".to_vec()),
+                        DoPessimisticCheck,
+                    )],
+                    key.to_raw().unwrap(),
+                    10.into(),
+                    20.into(),
+                    [(0, 20.into())],
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+    }
+
+    #[test]
+    fn review_19896_failed_fallback_keeps_old_lock_migratable() {
+        let _scenario = fail::FailScenario::setup();
+        let txn_ext = Arc::new(TxnExt::default());
+        let builder = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true);
+        let in_memory_peer_size_limit = builder.in_memory_peer_size_limit.clone();
+        let storage = builder.build_for_txn(txn_ext.clone()).unwrap();
+        let key = Key::from_raw(b"k1");
+
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)], 10, 10, false, false,
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!txn_ext.pessimistic_locks.read().get(&key).unwrap().1);
+        in_memory_peer_size_limit.store(0, Ordering::Relaxed);
+
+        // A definite pre-write rejection; no replacement lock is persisted.
+        fail::cfg("rockskv_async_write", "return").unwrap();
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                new_acquire_pessimistic_lock_command(
+                    vec![(key.clone(), false)], 10, 20, false, false,
+                ),
+                Box::new(move |res| tx.send(res).unwrap()),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap_err();
+        fail::remove("rockskv_async_write");
+
+        let mut raw_engine = storage.get_engine().engine;
+        let snapshot = raw_engine.snapshot(Default::default()).unwrap();
+        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        assert!(reader.load_lock(&key).unwrap().is_none());
+        let locks = txn_ext.pessimistic_locks.read();
+        let (old_lock, deleted) = locks.get(&key).unwrap();
+        assert_eq!(old_lock.for_update_ts, 10.into());
+        // Both leader-transfer implementations skip entries with this flag.
+        assert!(!deleted, "failed fallback made an acknowledged lock non-migratable");
+    }
+
+    #[test]
     fn test_disable_in_memory_pessimistic_locks() {
         let txn_ext = Arc::new(TxnExt::default());
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())

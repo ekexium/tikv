@@ -12,6 +12,7 @@ use std::{
 
 use api_version::{ApiV1, ApiV2, KvFormat};
 use collections::HashMap;
+use engine_traits::CF_LOCK;
 use errors::{extract_key_error, extract_region_error};
 use futures::executor::block_on;
 use grpcio::*;
@@ -234,6 +235,103 @@ fn test_raftkv_early_error_report() {
         }
     }
     fail::remove(raftkv_fp);
+}
+
+#[test_case(test_raftstore::new_server_cluster)]
+#[test_case(test_raftstore_v2::new_server_cluster)]
+fn review_failed_fallback_preserves_lock_on_transfer() {
+    let mut cluster = new_cluster(0, 3);
+    cluster.pd_client.disable_default_operator();
+    cluster.cfg.pessimistic_txn.pipelined = true;
+    cluster.cfg.pessimistic_txn.in_memory = true;
+    cluster.run();
+    let region_id = cluster.get_region(b"k1").get_id();
+    cluster.must_transfer_leader(region_id, new_peer(1, 1));
+
+    let engine = cluster.sim.rl().storages[&1].clone();
+    let storage = TestStorageBuilderApiV1::from_engine_and_lock_mgr(engine, MockLockManager::new())
+        .pipelined_pessimistic_lock(true)
+        .in_memory_pessimistic_lock(true)
+        .build()
+        .unwrap();
+    let mut ctx = Context::default();
+    ctx.set_region_id(region_id);
+    ctx.set_region_epoch(cluster.get_region_epoch(region_id));
+    ctx.set_peer(new_peer(1, 1));
+    let acquire = |keys: Vec<Key>, for_update_ts: u64| {
+        let mut cmd = new_acquire_pessimistic_lock_command_with_pk(
+            keys.into_iter().map(|key| (key, false)).collect(),
+            Some(b"k1"),
+            10,
+            for_update_ts,
+            false,
+            false,
+        );
+        *cmd.cmd.ctx_mut() = ctx.clone();
+        let (tx, rx) = channel();
+        storage
+            .sched_txn_command(
+                cmd,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    let key = Key::from_raw(b"k1");
+    acquire(vec![key.clone()], 10).unwrap().unwrap();
+
+    let snapshot = cluster.must_get_snapshot_of_region(region_id);
+    assert!(snapshot.get_cf(CF_LOCK, &key).unwrap().is_none());
+    let txn_ext = snapshot.txn_ext.clone().unwrap();
+    drop(snapshot);
+    // Fill the scheduler's default 512KiB peer quota with valid 2KiB keys.
+    // These filler entries only arrange the quota; k1 was acknowledged normally.
+    let overflow_key = Key::from_raw(&vec![b'y'; 2048]);
+    {
+        let mut locks = txn_ext.pessimistic_locks.write();
+        let old_lock = locks.get(&key).unwrap().0.clone();
+        let entry_size = overflow_key.len() + old_lock.memory_size();
+        let count = ((512 << 10) - locks.memory_size) / entry_size;
+        let fillers = (0..count)
+            .map(|i| {
+                let mut raw_key = vec![b'z'; 2048];
+                raw_key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                (Key::from_raw(&raw_key), old_lock.clone())
+            })
+            .collect();
+        locks.insert(fillers, 512 << 10, 100 << 20).unwrap();
+        assert!(locks.memory_size + entry_size > 512 << 10);
+    }
+
+    let fp = "raftkv_early_error_report";
+    fail::cfg(fp, &format!("return({})", region_id)).unwrap();
+    // Updating k1 together with one extra key now falls back to Raft. Reject the
+    // fallback before it is sent, while the region and term remain unchanged.
+    let fallback_result = acquire(vec![key.clone(), overflow_key], 20);
+    fail::remove(fp);
+    let old_lock_after_error = txn_ext.pessimistic_locks.read().get(&key).cloned();
+
+    cluster.must_transfer_leader(region_id, new_peer(2, 2));
+    let snapshot = cluster.must_get_snapshot_of_region(region_id);
+    let persisted_lock = snapshot
+        .get_cf(CF_LOCK, &key)
+        .unwrap()
+        .map(|bytes| txn_types::parse_lock(&bytes).unwrap());
+    drop(snapshot);
+    drop(storage);
+    cluster.shutdown();
+
+    assert!(fallback_result.is_err(), "{:?}", fallback_result);
+    assert!(
+        matches!(persisted_lock, Some(Either::Left(ref lock))
+            if lock.ts == 10.into() && lock.for_update_ts == 10.into()),
+        "acknowledged lock disappeared after rejected fallback and leader transfer; \
+         before transfer: {:?}; CF_LOCK after transfer: {:?}",
+        old_lock_after_error,
+        persisted_lock,
+    );
 }
 
 // FIXME: #[test_case(test_raftstore_v2::new_server_cluster)]
